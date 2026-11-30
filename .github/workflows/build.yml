@@ -1,0 +1,117 @@
+name: SuperSU Build
+
+# ARM-only release build. Everything that can be cached is cached, the test app
+# and AVD jobs are intentionally omitted, so repeat builds are as fast as
+# possible.
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: supersu-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build SuperSU (arm64 + arm32)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      # The ONDK download is by far the largest one-time cost. Restore it from
+      # the Actions cache whenever its version has not changed.
+      - name: Restore Magisk NDK
+        id: ndk-cache
+        uses: actions/cache@v5
+        with:
+          path: ${{ env.ANDROID_HOME }}/ndk/magisk
+          key: ondk-r30.2-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Set up build environment
+        uses: ./.github/actions/setup
+        with:
+          is-asset-build: true
+
+      - name: Build native binaries (ARM only)
+        run: python3 build.py -vr -c .github/ci.prop native
+
+      - name: Build release APK
+        run: python3 build.py -vr -c .github/ci.prop app
+
+      - name: Stop Gradle daemon
+        if: always()
+        run: ./app/gradlew --stop || true
+
+      - name: Name APK
+        id: apk
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_apk=$(find out -maxdepth 1 -type f -name 'app-release.apk' | head -n1)
+          if [ -z "$source_apk" ]; then echo 'No release APK found' >&2; exit 1; fi
+          name="SuperSU-$(git rev-parse --short=8 HEAD).apk"
+          cp "$source_apk" "out/$name"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "path=out/$name" >> "$GITHUB_OUTPUT"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: SuperSU-APK
+          path: ${{ steps.apk.outputs.path }}
+          if-no-files-found: error
+          compression-level: 0
+
+      # Always publish a build to this repository, using the built-in token.
+      - name: Publish release here
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: build-${{ github.run_number }}
+          APK: ${{ steps.apk.outputs.path }}
+          APK_NAME: ${{ steps.apk.outputs.name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          notes="SuperSU ARM build from $(git rev-parse --short=8 HEAD)"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK#$APK_NAME" --clobber
+          else
+            gh release create "$TAG" "$APK#$APK_NAME" --title "SuperSU $TAG" --notes "$notes"
+          fi
+
+      # When a PAT is available, make sure the distribution repository exists
+      # and publish exactly the same APK there. RELEASE_TOKEN needs repo scope.
+      - name: Publish to distribution repo
+        if: ${{ secrets.RELEASE_TOKEN != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          TARGET_REPO: mdmuntakim/supersu-magisk
+          TAG: supersu-${{ github.run_number }}
+          APK: ${{ steps.apk.outputs.path }}
+          APK_NAME: ${{ steps.apk.outputs.name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! gh repo view "$TARGET_REPO" >/dev/null 2>&1; then
+            gh repo create "$TARGET_REPO" --public \
+              --description "SuperSU - Magisk based root manager with root terminal and file manager"
+          fi
+          gh repo edit "$TARGET_REPO" \
+            --description "SuperSU - Magisk based root manager with root terminal and file manager"
+          notes="SuperSU ARM build from $(git rev-parse --short=8 HEAD)"
+          if gh release view "$TAG" --repo "$TARGET_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK#$APK_NAME" --repo "$TARGET_REPO" --clobber
+          else
+            gh release create "$TAG" "$APK#$APK_NAME" --repo "$TARGET_REPO" \
+              --title "SuperSU $TAG" --notes "$notes"
+          fi
+          echo "APK published to https://github.com/$TARGET_REPO/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"

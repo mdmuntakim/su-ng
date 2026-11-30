@@ -1,0 +1,54 @@
+package com.android.su.test
+
+import android.os.ParcelFileDescriptor.AutoCloseInputStream
+import androidx.annotation.Keep
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.android.su.core.Info
+import com.android.su.core.di.ServiceLocator
+import com.android.su.core.model.su.SuPolicy
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertTrue
+import org.junit.BeforeClass
+import org.junit.Test
+import org.junit.runner.RunWith
+
+@Keep
+@RunWith(AndroidJUnit4::class)
+class SmokeTest : TestCommon {
+
+    companion object {
+        @BeforeClass
+        @JvmStatic
+        fun before() = TestCommon.prerequisite()
+    }
+
+    @Test
+    fun testZygisk() {
+        assertTrue("Zygisk should be enabled", Info.isZygiskEnabled)
+    }
+
+    @Test
+    fun testSu() {
+        // Explicitly grant shell su access
+        val policy = SuPolicy(
+            uid = 2000,
+            policy = SuPolicy.ALLOW,
+            logging = false,
+            notification = false,
+        )
+        runBlocking {
+            ServiceLocator.policyDB.update(policy)
+        }
+
+        // Try to call su from ADB shell
+        val pfd = uiAutomation.executeShellCommand("su -c id")
+
+        // Check that root access is granted
+        AutoCloseInputStream(pfd).reader().use {
+            assertTrue(
+                "Cannot grant root permission from shell",
+                it.readText().contains("uid=0")
+            )
+        }
+    }
+}
